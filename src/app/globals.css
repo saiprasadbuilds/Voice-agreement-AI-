@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-container {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+  .stamp-page {
+    box-shadow: none !important;
+    border: none !important;
+    page-break-after: always;
+  }
+  .stamp-page:last-child {
+    page-break-after: auto;
+  }
+}
