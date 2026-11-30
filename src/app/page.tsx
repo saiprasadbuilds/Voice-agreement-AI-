@@ -8,9 +8,11 @@ import {
   Mic,
   MicOff,
   PhoneOff,
+  Plus,
   Printer,
   Send,
   Sparkles,
+  Trash2,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -28,7 +30,7 @@ interface ChatMessage {
 }
 
 const INITIAL_GREETING =
-  "Hi! Welcome to Agreement AI. Which agreement would you like to create today, and is it for residential or commercial use?";
+  "నమస్కారం! అగ్రిమెంట్ ఏఐకి స్వాగతం. ఈరోజు మీరు ఏ అగ్రిమెంట్ తయారు చేయాలనుకుంటున్నారు? ఇది ఇంటి అద్దె కోసమా లేక వ్యాపారం కోసమా?";
 
 function float32ToPcm16Base64(input: Float32Array, inputRate: number): string {
   const targetRate = 16000;
@@ -56,7 +58,9 @@ export default function HomePage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [fields, setFields] = useState<RentalAgreementFields>(EMPTY_RENTAL_FIELDS);
   const [subCategory, setSubCategory] = useState<RentalSubCategory>("unknown");
+  const [customClauseAsked, setCustomClauseAsked] = useState(false);
   const [readyToGenerate, setReadyToGenerate] = useState(false);
+  const [newCustomClause, setNewCustomClause] = useState("");
 
   const [sessionActive, setSessionActive] = useState(false);
   const [status, setStatus] = useState<
@@ -74,16 +78,18 @@ export default function HomePage() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const playbackSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
-  const greetingCacheRef = useRef<string | null>(null);
+  const greetingArrayBufferRef = useRef<ArrayBuffer | null>(null);
 
   const isSpeakingRef = useRef(false);
   const mutedRef = useRef(false);
   const messagesRef = useRef<ChatMessage[]>([]);
   const fieldsRef = useRef<RentalAgreementFields>(EMPTY_RENTAL_FIELDS);
   const subCategoryRef = useRef<RentalSubCategory>("unknown");
+  const customClauseAskedRef = useRef(false);
   const processingTurnRef = useRef(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -104,6 +110,10 @@ export default function HomePage() {
     subCategoryRef.current = subCategory;
   }, [subCategory]);
 
+  useEffect(() => {
+    customClauseAskedRef.current = customClauseAsked;
+  }, [customClauseAsked]);
+
   const filledCount = useMemo(() => {
     return FIELD_LABELS.filter((item) => {
       const val = fields[item.key];
@@ -112,6 +122,15 @@ export default function HomePage() {
   }, [fields]);
 
   const stopAiSpeech = useCallback(() => {
+    if (playbackSourceRef.current) {
+      try {
+        playbackSourceRef.current.stop();
+        playbackSourceRef.current.disconnect();
+      } catch {
+        // Ignore if already stopped
+      }
+      playbackSourceRef.current = null;
+    }
     if (currentAudioRef.current) {
       currentAudioRef.current.pause();
       currentAudioRef.current.src = "";
@@ -132,41 +151,64 @@ export default function HomePage() {
       setStatus("speaking");
 
       try {
-        let audioUrl = isGreeting ? greetingCacheRef.current : null;
+        let arrayBuf: ArrayBuffer | null = isGreeting
+          ? greetingArrayBufferRef.current
+          : null;
 
-        if (!audioUrl) {
+        if (!arrayBuf) {
           const res = await fetch("/api/tts", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ text }),
           });
           if (!res.ok) {
-            throw new Error("TTS request failed");
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.error || `TTS HTTP ${res.status}`);
           }
-          const blob = await res.blob();
-          audioUrl = URL.createObjectURL(blob);
+          arrayBuf = await res.arrayBuffer();
           if (isGreeting) {
-            greetingCacheRef.current = audioUrl;
+            greetingArrayBufferRef.current = arrayBuf;
           }
         }
 
-        const audio = new Audio(audioUrl);
-        currentAudioRef.current = audio;
-
-        await new Promise<void>((resolve) => {
-          audio.onended = () => resolve();
-          audio.onerror = () => resolve();
-          audio.play().catch(() => resolve());
-        });
-
-        if (!isGreeting && audioUrl !== greetingCacheRef.current) {
+        // Play via unlocked AudioContext when available (immune to async autoplay blocks)
+        const ctx = audioCtxRef.current;
+        if (ctx) {
+          if (ctx.state === "suspended") {
+            await ctx.resume();
+          }
+          const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+          await new Promise<void>((resolve) => {
+            const source = ctx.createBufferSource();
+            source.buffer = decoded;
+            source.connect(ctx.destination);
+            playbackSourceRef.current = source;
+            source.onended = () => {
+              playbackSourceRef.current = null;
+              resolve();
+            };
+            source.start(0);
+          });
+        } else {
+          // Text-mode fallback using HTMLAudioElement
+          const blob = new Blob([arrayBuf], { type: "audio/mpeg" });
+          const audioUrl = URL.createObjectURL(blob);
+          const audio = new Audio(audioUrl);
+          currentAudioRef.current = audio;
+          await new Promise<void>((resolve) => {
+            audio.onended = () => resolve();
+            audio.onerror = () => resolve();
+            audio.play().catch(() => resolve());
+          });
           URL.revokeObjectURL(audioUrl);
         }
       } catch (err) {
-        console.error("TTS playback error:", err);
+        const msg = err instanceof Error ? err.message : "TTS playback failed";
+        setErrorMsg(`Voice playback error: ${msg}`);
       } finally {
         isSpeakingRef.current = false;
         currentAudioRef.current = null;
+        playbackSourceRef.current = null;
         setStatus(wsRef.current ? "listening" : "idle");
       }
     },
@@ -197,6 +239,7 @@ export default function HomePage() {
             messages: nextMessages,
             currentFields: fieldsRef.current,
             subCategory: subCategoryRef.current,
+            customClauseAsked: customClauseAskedRef.current,
           }),
         });
 
@@ -207,6 +250,9 @@ export default function HomePage() {
 
         if (data.subCategory) {
           setSubCategory(data.subCategory);
+        }
+        if (typeof data.customClauseAsked === "boolean") {
+          setCustomClauseAsked(data.customClauseAsked);
         }
         if (data.updatedFields) {
           setFields((prev) => ({
@@ -266,6 +312,13 @@ export default function HomePage() {
     setStatus("connecting");
 
     try {
+      // Create and unlock AudioContext synchronously inside user click gesture
+      const audioCtx = new AudioContext();
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
+      audioCtxRef.current = audioCtx;
+
       // 1. Get ElevenLabs single-use realtime_scribe token
       const tokenRes = await fetch("/api/stt-token", { method: "POST" });
       const tokenData = await tokenRes.json();
@@ -284,13 +337,15 @@ export default function HomePage() {
       });
       streamRef.current = stream;
 
-      const audioCtx = new AudioContext();
-      audioCtxRef.current = audioCtx;
       const source = audioCtx.createMediaStreamSource(stream);
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       processorRef.current = processor;
 
-      // 3. Open direct WebSocket to ElevenLabs Scribe v3 Live
+      // Keep mic graph alive without feeding mic back into speakers
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
+
+      // 3. Open direct WebSocket to ElevenLabs Scribe v3 Live (no fixed language_code -> auto-detects English/Telugu)
       const params = new URLSearchParams({
         model_id: "scribe_v3_live",
         commit_strategy: "vad",
@@ -310,7 +365,8 @@ export default function HomePage() {
       ws.onopen = async () => {
         setSessionActive(true);
         source.connect(processor);
-        processor.connect(audioCtx.destination);
+        processor.connect(silentGain);
+        silentGain.connect(audioCtx.destination);
 
         if (messagesRef.current.length === 0) {
           setMessages([{ role: "assistant", content: INITIAL_GREETING }]);
@@ -431,6 +487,24 @@ export default function HomePage() {
       setMessages([{ role: "assistant", content: INITIAL_GREETING }]);
     }
     void handleUserTurn(msg);
+  };
+
+  const handleAddCustomClause = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clause = newCustomClause.trim();
+    if (!clause) return;
+    setFields((prev) => ({
+      ...prev,
+      specialClauses: [...(prev.specialClauses || []), clause],
+    }));
+    setNewCustomClause("");
+  };
+
+  const handleRemoveCustomClause = (idx: number) => {
+    setFields((prev) => ({
+      ...prev,
+      specialClauses: (prev.specialClauses || []).filter((_, i) => i !== idx),
+    }));
   };
 
   return (
@@ -559,7 +633,7 @@ export default function HomePage() {
                 {status === "idle"
                   ? "Ready — click Start Live Voice or type below"
                   : status === "listening"
-                  ? "Listening (Scribe v3 Live VAD turn detection)..."
+                  ? "Listening (Scribe v3 Live auto-detects Telugu / English)..."
                   : status === "thinking"
                   ? "GPT-5.6 Luna extracting & thinking..."
                   : status === "speaking"
@@ -579,10 +653,10 @@ export default function HomePage() {
           <div className="flex-1 space-y-3 overflow-y-auto p-4">
             {messages.length === 0 && (
               <div className="rounded-lg border border-dashed border-slate-700 bg-slate-950/40 p-4 text-xs text-slate-400">
-                Click <strong>Start Live Voice</strong> to begin. The AI will greet you,
-                figure out whether you need a <strong>Residential</strong> or{" "}
-                <strong>Commercial</strong> rental agreement from your situation, and
-                fill the agreement on the right in real time.
+                Click <strong>Start Live Voice</strong> to begin. The AI greets you in
+                Telugu, and you can reply in <strong>English, Telugu, or mixed</strong>
+                —it will adapt automatically, collect all details (plus any custom clause
+                if you want one), and build your agreement in real time.
               </div>
             )}
 
@@ -714,25 +788,77 @@ export default function HomePage() {
                 stampMargin={stampMargin}
               />
             ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {FIELD_LABELS.map((item) => (
-                  <div key={item.key} className="space-y-1">
-                    <label className="block text-xs font-medium text-slate-400">
-                      {item.group} • {item.label}
-                    </label>
+              <div className="space-y-6">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {FIELD_LABELS.map((item) => (
+                    <div key={item.key} className="space-y-1">
+                      <label className="block text-xs font-medium text-slate-400">
+                        {item.group} • {item.label}
+                      </label>
+                      <input
+                        type="text"
+                        value={(fields[item.key] as string) || ""}
+                        onChange={(e) =>
+                          setFields((prev) => ({
+                            ...prev,
+                            [item.key]: e.target.value,
+                          }))
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                {/* Custom Points / Special Clauses Editor */}
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4">
+                  <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    Custom Points / Special Clauses (Optional, added after point 12)
+                  </h3>
+                  {fields.specialClauses.length === 0 ? (
+                    <p className="mb-3 text-xs text-slate-500">
+                      No custom points added.
+                    </p>
+                  ) : (
+                    <ul className="mb-3 space-y-2">
+                      {fields.specialClauses.map((clause, idx) => (
+                        <li
+                          key={idx}
+                          className="flex items-start justify-between gap-2 rounded border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200"
+                        >
+                          <span>
+                            <strong>{13 + idx})</strong> {clause}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveCustomClause(idx)}
+                            className="text-slate-400 hover:text-rose-400"
+                            title="Remove point"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <form onSubmit={handleAddCustomClause} className="flex gap-2">
                     <input
                       type="text"
-                      value={(fields[item.key] as string) || ""}
-                      onChange={(e) =>
-                        setFields((prev) => ({
-                          ...prev,
-                          [item.key]: e.target.value,
-                        }))
-                      }
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+                      value={newCustomClause}
+                      onChange={(e) => setNewCustomClause(e.target.value)}
+                      placeholder="Add a custom point (e.g., One two-wheeler parking included)"
+                      className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
                     />
-                  </div>
-                ))}
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add Point
+                    </button>
+                  </form>
+                </div>
               </div>
             )}
           </div>

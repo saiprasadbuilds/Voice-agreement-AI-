@@ -29,7 +29,6 @@ export async function POST(req: NextRequest) {
         text,
         modelId: "eleven_v4_turbo",
         outputFormat: "mp3_44100_128",
-        optimizeStreamingLatency: 3,
       }
     );
 
