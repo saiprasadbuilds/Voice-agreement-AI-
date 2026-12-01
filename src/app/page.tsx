@@ -127,6 +127,7 @@ export default function HomePage() {
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   const isSpeakingRef = useRef(false);
+  const echoCooldownUntilRef = useRef(0);
   const mutedRef = useRef(false);
   const sessionDesiredRef = useRef(false);
   const speechLanguageRef = useRef<SpeechLangOption>("");
@@ -259,6 +260,8 @@ export default function HomePage() {
         const msg = err instanceof Error ? err.message : "TTS playback failed";
         setErrorMsg(`Voice playback error: ${msg}`);
       } finally {
+        // Keep mic silenced briefly after TTS playback ends so speaker echo / audio buffers flush cleanly
+        echoCooldownUntilRef.current = Date.now() + 500;
         isSpeakingRef.current = false;
         currentAudioRef.current = null;
         playbackSourceRef.current = null;
@@ -355,7 +358,9 @@ export default function HomePage() {
         model_id: "scribe_v3_live",
         commit_strategy: "vad",
         audio_format: "pcm_16000",
+        vad_threshold: "0.55",
         vad_silence_threshold_secs: "0.9",
+        min_speech_duration_ms: "250",
         min_silence_duration_ms: "600",
         no_verbatim: "true",
         filter_background_audio: "true",
@@ -376,14 +381,18 @@ export default function HomePage() {
         try {
           const data = JSON.parse(event.data);
           const transcriptText = (data.text ?? data.transcript ?? "").trim();
+          const ignoreForPlayback =
+            isSpeakingRef.current ||
+            processingTurnRef.current ||
+            Date.now() < echoCooldownUntilRef.current;
 
           if (data.message_type === "partial_transcript") {
-            if (!isSpeakingRef.current && !processingTurnRef.current) {
+            if (!ignoreForPlayback) {
               setPartialTranscript(transcriptText);
             }
           } else if (data.message_type === "committed_transcript") {
             setPartialTranscript("");
-            if (!isSpeakingRef.current && !processingTurnRef.current && transcriptText) {
+            if (!ignoreForPlayback && transcriptText) {
               void handleUserTurn(transcriptText);
             }
           } else if (data.message_type && data.message_type.includes("error")) {
@@ -420,7 +429,19 @@ export default function HomePage() {
             audioCtxRef.current &&
             audioCtxRef.current.state !== "closed"
           ) {
-            void openScribeWebSocket(audioCtxRef.current);
+            openScribeWebSocket(audioCtxRef.current)
+              .then(() => {
+                setErrorMsg(null);
+                if (!isSpeakingRef.current && !processingTurnRef.current) {
+                  setStatus("listening");
+                }
+              })
+              .catch(() => {
+                setErrorMsg("Live STT disconnected. Tap Start Live Voice to resume.");
+                setSessionActive(false);
+                setStatus("idle");
+                sessionDesiredRef.current = false;
+              });
           }
         }, 500);
       };
@@ -512,9 +533,12 @@ export default function HomePage() {
           return;
         }
 
-        // Send silent keepalive frames while AI speaks/thinks or mic is muted so ElevenLabs never closes the WebSocket
+        // Send silent keepalive frames while AI speaks/thinks, during post-TTS echo cooldown, or when muted
         const shouldSilence =
-          mutedRef.current || isSpeakingRef.current || processingTurnRef.current;
+          mutedRef.current ||
+          isSpeakingRef.current ||
+          processingTurnRef.current ||
+          Date.now() < echoCooldownUntilRef.current;
 
         const inputData = e.inputBuffer.getChannelData(0);
         const audioBase64 = shouldSilence
