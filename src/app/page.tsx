@@ -29,19 +29,59 @@ interface ChatMessage {
   content: string;
 }
 
+type SpeechLangOption = "" | "hi" | "en" | "te";
+
 const INITIAL_GREETING =
   "నమస్కారం! అగ్రిమెంట్ ఏఐకి స్వాగతం. ఈరోజు మీరు ఏ అగ్రిమెంట్ తయారు చేయాలనుకుంటున్నారు? ఇది ఇంటి అద్దె కోసమా లేక వ్యాపారం కోసమా?";
 
+// Cache exact real-time silent PCM16 frame for a given chunk length to keep Scribe WS alive without extra audio duration
+const silentFrameCache = new Map<number, string>();
+function getSilentPcm16Base64(inputLength: number, inputRate: number): string {
+  const targetSamples = Math.max(1, Math.floor((inputLength * 16000) / inputRate));
+  const cached = silentFrameCache.get(targetSamples);
+  if (cached) return cached;
+  const byteLen = targetSamples * 2;
+  const zeroStr = "\0".repeat(byteLen);
+  const encoded = btoa(zeroStr);
+  silentFrameCache.set(targetSamples, encoded);
+  return encoded;
+}
+
 function float32ToPcm16Base64(input: Float32Array, inputRate: number): string {
   const targetRate = 16000;
+  if (inputRate === targetRate) {
+    const buffer = new ArrayBuffer(input.length * 2);
+    const view = new DataView(buffer);
+    for (let i = 0; i < input.length; i++) {
+      const sample = Math.max(-1, Math.min(1, input[i]));
+      view.setInt16(i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+    }
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  }
+
+  // Box-filter averaging downsample to avoid aliasing distortion on 44.1kHz/48kHz mobile mics
   const ratio = inputRate / targetRate;
   const newLength = Math.max(1, Math.floor(input.length / ratio));
   const buffer = new ArrayBuffer(newLength * 2);
   const view = new DataView(buffer);
 
   for (let i = 0; i < newLength; i++) {
-    const srcIdx = Math.min(input.length - 1, Math.floor(i * ratio));
-    const sample = Math.max(-1, Math.min(1, input[srcIdx]));
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end; j++) {
+      sum += input[j];
+      count++;
+    }
+    const avg = count > 0 ? sum / count : input[Math.min(input.length - 1, start)];
+    const sample = Math.max(-1, Math.min(1, avg));
     view.setInt16(i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
   }
 
@@ -61,6 +101,7 @@ export default function HomePage() {
   const [customClauseAsked, setCustomClauseAsked] = useState(false);
   const [readyToGenerate, setReadyToGenerate] = useState(false);
   const [newCustomClause, setNewCustomClause] = useState("");
+  const [speechLanguage, setSpeechLanguage] = useState<SpeechLangOption>("");
 
   const [sessionActive, setSessionActive] = useState(false);
   const [status, setStatus] = useState<
@@ -83,24 +124,34 @@ export default function HomePage() {
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const greetingArrayBufferRef = useRef<ArrayBuffer | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   const isSpeakingRef = useRef(false);
   const mutedRef = useRef(false);
+  const sessionDesiredRef = useRef(false);
+  const speechLanguageRef = useRef<SpeechLangOption>("");
   const messagesRef = useRef<ChatMessage[]>([]);
   const fieldsRef = useRef<RentalAgreementFields>(EMPTY_RENTAL_FIELDS);
   const subCategoryRef = useRef<RentalSubCategory>("unknown");
   const customClauseAskedRef = useRef(false);
   const processingTurnRef = useRef(false);
-  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     mutedRef.current = muted;
   }, [muted]);
 
   useEffect(() => {
+    speechLanguageRef.current = speechLanguage;
+  }, [speechLanguage]);
+
+  // Scroll ONLY the inner conversation container, never the full page
+  useEffect(() => {
     messagesRef.current = messages;
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    const container = chatScrollRef.current;
+    if (container) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [messages, partialTranscript]);
 
   useEffect(() => {
     fieldsRef.current = fields;
@@ -120,6 +171,10 @@ export default function HomePage() {
       return typeof val === "string" && val.trim().length > 0;
     }).length;
   }, [fields]);
+
+  const hasOpenSocket = useCallback(() => {
+    return Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN);
+  }, []);
 
   const stopAiSpeech = useCallback(() => {
     if (playbackSourceRef.current) {
@@ -142,7 +197,7 @@ export default function HomePage() {
   const speakText = useCallback(
     async (text: string, isGreeting = false) => {
       if (!ttsEnabled) {
-        setStatus(wsRef.current ? "listening" : "idle");
+        setStatus(hasOpenSocket() ? "listening" : "idle");
         return;
       }
 
@@ -171,9 +226,8 @@ export default function HomePage() {
           }
         }
 
-        // Play via unlocked AudioContext when available (immune to async autoplay blocks)
         const ctx = audioCtxRef.current;
-        if (ctx) {
+        if (ctx && ctx.state !== "closed") {
           if (ctx.state === "suspended") {
             await ctx.resume();
           }
@@ -190,7 +244,6 @@ export default function HomePage() {
             source.start(0);
           });
         } else {
-          // Text-mode fallback using HTMLAudioElement
           const blob = new Blob([arrayBuf], { type: "audio/mpeg" });
           const audioUrl = URL.createObjectURL(blob);
           const audio = new Audio(audioUrl);
@@ -209,10 +262,10 @@ export default function HomePage() {
         isSpeakingRef.current = false;
         currentAudioRef.current = null;
         playbackSourceRef.current = null;
-        setStatus(wsRef.current ? "listening" : "idle");
+        setStatus(hasOpenSocket() ? "listening" : "idle");
       }
     },
-    [stopAiSpeech, ttsEnabled]
+    [hasOpenSocket, stopAiSpeech, ttsEnabled]
   );
 
   const handleUserTurn = useCallback(
@@ -240,6 +293,7 @@ export default function HomePage() {
             currentFields: fieldsRef.current,
             subCategory: subCategoryRef.current,
             customClauseAsked: customClauseAskedRef.current,
+            preferredLanguage: speechLanguageRef.current,
           }),
         });
 
@@ -276,15 +330,117 @@ export default function HomePage() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Conversation error";
         setErrorMsg(msg);
-        setStatus(wsRef.current ? "listening" : "idle");
+        setStatus(hasOpenSocket() ? "listening" : "idle");
       } finally {
         processingTurnRef.current = false;
       }
     },
-    [speakText]
+    [hasOpenSocket, speakText]
+  );
+
+  const openScribeWebSocket = useCallback(
+    async (audioCtx: AudioContext, langOverride?: SpeechLangOption) => {
+      const tokenRes = await fetch("/api/stt-token", { method: "POST" });
+      const tokenData = await tokenRes.json();
+      if (!tokenRes.ok || !tokenData.token) {
+        throw new Error(tokenData.error || "Failed to obtain STT token");
+      }
+
+      if (!sessionDesiredRef.current) return null;
+
+      const selectedLang =
+        langOverride !== undefined ? langOverride : speechLanguageRef.current;
+
+      const params = new URLSearchParams({
+        model_id: "scribe_v3_live",
+        commit_strategy: "vad",
+        audio_format: "pcm_16000",
+        vad_silence_threshold_secs: "0.9",
+        min_silence_duration_ms: "600",
+        no_verbatim: "true",
+        filter_background_audio: "true",
+        token: tokenData.token,
+      });
+
+      // Only pass language_code when the user explicitly selects a language
+      if (selectedLang) {
+        params.append("language_code", selectedLang);
+      }
+
+      const ws = new WebSocket(
+        `wss://api.elevenlabs.io/v1/speech-to-text/realtime?${params.toString()}`
+      );
+      wsRef.current = ws;
+
+      ws.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          const transcriptText = (data.text ?? data.transcript ?? "").trim();
+
+          if (data.message_type === "partial_transcript") {
+            if (!isSpeakingRef.current && !processingTurnRef.current) {
+              setPartialTranscript(transcriptText);
+            }
+          } else if (data.message_type === "committed_transcript") {
+            setPartialTranscript("");
+            if (!isSpeakingRef.current && !processingTurnRef.current && transcriptText) {
+              void handleUserTurn(transcriptText);
+            }
+          } else if (data.message_type && data.message_type.includes("error")) {
+            setErrorMsg(data.message || data.error || "Realtime STT error");
+          }
+        } catch {
+          // Ignore non-JSON frames
+        }
+      };
+
+      ws.onerror = () => {
+        if (sessionDesiredRef.current) {
+          setErrorMsg("Live STT connection interrupted—reconnecting...");
+        }
+      };
+
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+        setPartialTranscript("");
+
+        if (!sessionDesiredRef.current) {
+          setSessionActive(false);
+          setStatus("idle");
+          return;
+        }
+
+        // Auto-reconnect seamlessly if the user didn't click End Call
+        setTimeout(() => {
+          if (
+            sessionDesiredRef.current &&
+            !wsRef.current &&
+            audioCtxRef.current &&
+            audioCtxRef.current.state !== "closed"
+          ) {
+            void openScribeWebSocket(audioCtxRef.current);
+          }
+        }, 500);
+      };
+
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        setTimeout(() => {
+          if (ws.readyState !== WebSocket.OPEN) {
+            reject(new Error("WebSocket connection timed out"));
+          }
+        }, 10000);
+      });
+
+      return ws;
+    },
+    [handleUserTurn]
   );
 
   const stopVoiceSession = useCallback(() => {
+    sessionDesiredRef.current = false;
     stopAiSpeech();
     if (processorRef.current) {
       processorRef.current.disconnect();
@@ -299,8 +455,9 @@ export default function HomePage() {
       streamRef.current = null;
     }
     if (wsRef.current) {
-      wsRef.current.close();
+      const ws = wsRef.current;
       wsRef.current = null;
+      ws.close();
     }
     setSessionActive(false);
     setPartialTranscript("");
@@ -310,23 +467,17 @@ export default function HomePage() {
   const startVoiceSession = useCallback(async () => {
     setErrorMsg(null);
     setStatus("connecting");
+    sessionDesiredRef.current = true;
 
     try {
-      // Create and unlock AudioContext synchronously inside user click gesture
+      // Create & unlock AudioContext synchronously inside user click gesture
       const audioCtx = new AudioContext();
       if (audioCtx.state === "suspended") {
         await audioCtx.resume();
       }
       audioCtxRef.current = audioCtx;
 
-      // 1. Get ElevenLabs single-use realtime_scribe token
-      const tokenRes = await fetch("/api/stt-token", { method: "POST" });
-      const tokenData = await tokenRes.json();
-      if (!tokenRes.ok || !tokenData.token) {
-        throw new Error(tokenData.error || "Failed to obtain STT token");
-      }
-
-      // 2. Capture microphone
+      // Capture microphone
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
@@ -341,83 +492,36 @@ export default function HomePage() {
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       processorRef.current = processor;
 
-      // Keep mic graph alive without feeding mic back into speakers
       const silentGain = audioCtx.createGain();
       silentGain.gain.value = 0;
 
-      // 3. Open direct WebSocket to ElevenLabs Scribe v3 Live (no fixed language_code -> auto-detects English/Telugu)
-      const params = new URLSearchParams({
-        model_id: "scribe_v3_live",
-        commit_strategy: "vad",
-        audio_format: "pcm_16000",
-        vad_silence_threshold_secs: "0.9",
-        min_silence_duration_ms: "600",
-        no_verbatim: "true",
-        filter_background_audio: "true",
-        token: tokenData.token,
-      });
+      // Open direct WebSocket to ElevenLabs Scribe v3 Live
+      const ws = await openScribeWebSocket(audioCtx);
+      if (!ws || !sessionDesiredRef.current) {
+        stopVoiceSession();
+        return;
+      }
 
-      const ws = new WebSocket(
-        `wss://api.elevenlabs.io/v1/speech-to-text/realtime?${params.toString()}`
-      );
-      wsRef.current = ws;
-
-      ws.onopen = async () => {
-        setSessionActive(true);
-        source.connect(processor);
-        processor.connect(silentGain);
-        silentGain.connect(audioCtx.destination);
-
-        if (messagesRef.current.length === 0) {
-          setMessages([{ role: "assistant", content: INITIAL_GREETING }]);
-          await speakText(INITIAL_GREETING, true);
-        } else {
-          setStatus("listening");
-        }
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          const transcriptText = (data.text ?? data.transcript ?? "").trim();
-
-          if (data.message_type === "partial_transcript") {
-            if (!isSpeakingRef.current && transcriptText) {
-              setPartialTranscript(transcriptText);
-            }
-          } else if (data.message_type === "committed_transcript") {
-            if (!isSpeakingRef.current && transcriptText) {
-              void handleUserTurn(transcriptText);
-            }
-          } else if (data.message_type && data.message_type.includes("error")) {
-            setErrorMsg(data.message || data.error || "Realtime STT error");
-          }
-        } catch {
-          // Ignore non-JSON frames
-        }
-      };
-
-      ws.onerror = () => {
-        setErrorMsg("Live STT WebSocket connection error.");
-      };
-
-      ws.onclose = () => {
-        setSessionActive(false);
-        setStatus("idle");
-      };
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
 
       processor.onaudioprocess = (e) => {
-        if (
-          ws.readyState !== WebSocket.OPEN ||
-          mutedRef.current ||
-          isSpeakingRef.current ||
-          processingTurnRef.current
-        ) {
+        const activeWs = wsRef.current;
+        if (!activeWs || activeWs.readyState !== WebSocket.OPEN) {
           return;
         }
+
+        // Send silent keepalive frames while AI speaks/thinks or mic is muted so ElevenLabs never closes the WebSocket
+        const shouldSilence =
+          mutedRef.current || isSpeakingRef.current || processingTurnRef.current;
+
         const inputData = e.inputBuffer.getChannelData(0);
-        const audioBase64 = float32ToPcm16Base64(inputData, audioCtx.sampleRate);
-        ws.send(
+        const audioBase64 = shouldSilence
+          ? getSilentPcm16Base64(inputData.length, audioCtx.sampleRate)
+          : float32ToPcm16Base64(inputData, audioCtx.sampleRate);
+
+        activeWs.send(
           JSON.stringify({
             message_type: "input_audio_chunk",
             audio_base_64: audioBase64,
@@ -426,12 +530,44 @@ export default function HomePage() {
           })
         );
       };
+
+      setSessionActive(true);
+
+      if (messagesRef.current.length === 0) {
+        setMessages([{ role: "assistant", content: INITIAL_GREETING }]);
+        await speakText(INITIAL_GREETING, true);
+      } else {
+        setStatus("listening");
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Could not start voice session";
       setErrorMsg(msg);
       stopVoiceSession();
     }
-  }, [handleUserTurn, speakText, stopVoiceSession]);
+  }, [openScribeWebSocket, speakText, stopVoiceSession]);
+
+  const handleLanguageChange = async (newLang: SpeechLangOption) => {
+    setSpeechLanguage(newLang);
+    speechLanguageRef.current = newLang;
+
+    // If a live session is active, swap the WebSocket seamlessly to apply the new language setting
+    if (sessionDesiredRef.current && audioCtxRef.current) {
+      const oldWs = wsRef.current;
+      wsRef.current = null;
+      if (oldWs) {
+        oldWs.onclose = null;
+        oldWs.close();
+      }
+      try {
+        await openScribeWebSocket(audioCtxRef.current, newLang);
+        if (!isSpeakingRef.current && !processingTurnRef.current) {
+          setStatus("listening");
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to switch language");
+      }
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -507,10 +643,19 @@ export default function HomePage() {
     }));
   };
 
+  const languageStatusLabel =
+    speechLanguage === "te"
+      ? "Telugu"
+      : speechLanguage === "hi"
+      ? "Hindi"
+      : speechLanguage === "en"
+      ? "English"
+      : "Auto-Detect";
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       {/* Header */}
-      <header className="no-print border-b border-slate-800 bg-slate-900/70 px-6 py-3.5 backdrop-blur">
+      <header className="no-print border-b border-slate-800 bg-slate-900/70 px-4 py-3.5 backdrop-blur sm:px-6">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 font-bold text-white">
@@ -527,7 +672,32 @@ export default function HomePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-300">
+              <span>Language:</span>
+              <select
+                value={speechLanguage}
+                onChange={(e) =>
+                  void handleLanguageChange(e.target.value as SpeechLangOption)
+                }
+                aria-label="Speech Language"
+                className="bg-transparent font-semibold text-indigo-300 focus:outline-none"
+              >
+                <option value="" className="bg-slate-900 text-slate-200">
+                  Auto (Detect)
+                </option>
+                <option value="en" className="bg-slate-900 text-slate-200">
+                  English
+                </option>
+                <option value="te" className="bg-slate-900 text-slate-200">
+                  Telugu
+                </option>
+                <option value="hi" className="bg-slate-900 text-slate-200">
+                  Hindi
+                </option>
+              </select>
+            </label>
+
             <span className="rounded-full border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-300">
               Type:{" "}
               <strong className="text-indigo-400">
@@ -551,7 +721,7 @@ export default function HomePage() {
       {/* Main Split Workspace */}
       <main className="mx-auto grid max-w-[1440px] grid-cols-1 gap-6 p-4 lg:grid-cols-12 lg:p-6">
         {/* Left: Live Voice & Chat Panel */}
-        <section className="no-print flex h-[82vh] flex-col rounded-xl border border-slate-800 bg-slate-900/60 lg:col-span-5">
+        <section className="no-print flex h-[72vh] flex-col rounded-xl border border-slate-800 bg-slate-900/60 sm:h-[82vh] lg:col-span-5">
           {/* Voice Controls Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
             <div className="flex items-center gap-2">
@@ -583,7 +753,11 @@ export default function HomePage() {
                       : "border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
                   }`}
                 >
-                  {muted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                  {muted ? (
+                    <MicOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5" />
+                  )}
                   {muted ? "Muted" : "Mic On"}
                 </button>
               )}
@@ -592,7 +766,7 @@ export default function HomePage() {
                 <button
                   onClick={() => {
                     stopAiSpeech();
-                    setStatus(wsRef.current ? "listening" : "idle");
+                    setStatus(hasOpenSocket() ? "listening" : "idle");
                   }}
                   className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-2 text-xs font-medium text-indigo-300 hover:bg-indigo-500/20"
                 >
@@ -629,11 +803,11 @@ export default function HomePage() {
                     : "bg-slate-600"
                 }`}
               />
-              <span className="capitalize text-slate-300">
+              <span className="text-slate-300">
                 {status === "idle"
                   ? "Ready — click Start Live Voice or type below"
                   : status === "listening"
-                  ? "Listening (Scribe v3 Live auto-detects Telugu / English)..."
+                  ? `Listening (Scribe v3 Live • ${languageStatusLabel})...`
                   : status === "thinking"
                   ? "GPT-5.6 Luna extracting & thinking..."
                   : status === "speaking"
@@ -649,14 +823,16 @@ export default function HomePage() {
             </div>
           )}
 
-          {/* Transcript Messages */}
-          <div className="flex-1 space-y-3 overflow-y-auto p-4">
+          {/* Transcript Messages (only this container scrolls) */}
+          <div
+            ref={chatScrollRef}
+            className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4"
+          >
             {messages.length === 0 && (
               <div className="rounded-lg border border-dashed border-slate-700 bg-slate-950/40 p-4 text-xs text-slate-400">
                 Click <strong>Start Live Voice</strong> to begin. The AI greets you in
-                Telugu, and you can reply in <strong>English, Telugu, or mixed</strong>
-                —it will adapt automatically, collect all details (plus any custom clause
-                if you want one), and build your agreement in real time.
+                Telugu, and you can reply in <strong>English, Telugu, or Hindi</strong>{" "}
+                (or pick a specific language from the dropdown above).
               </div>
             )}
 
@@ -684,7 +860,6 @@ export default function HomePage() {
                 </div>
               </div>
             )}
-            <div ref={chatEndRef} />
           </div>
 
           {/* Text Input Fallback */}

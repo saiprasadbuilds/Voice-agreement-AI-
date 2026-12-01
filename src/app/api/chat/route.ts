@@ -51,15 +51,27 @@ export async function POST(req: NextRequest) {
       currentFields: RentalAgreementFields;
       subCategory: RentalSubCategory;
       customClauseAsked?: boolean;
+      preferredLanguage?: string;
     };
 
     const model = process.env.OPENAI_MODEL || "gpt-5.6-luna";
+
+    const langNameMap: Record<string, string> = {
+      te: "Telugu",
+      hi: "Hindi",
+      en: "English",
+    };
+    const langHint =
+      body.preferredLanguage && langNameMap[body.preferredLanguage]
+        ? `User selected speech language: ${langNameMap[body.preferredLanguage]}. Reply in ${langNameMap[body.preferredLanguage]} unless the user explicitly switches.`
+        : "Speech language: Auto-detect (match whichever language the user uses in their latest message).";
 
     const contextMessage = `Current Date: ${new Date().toLocaleDateString("en-IN", {
       day: "numeric",
       month: "long",
       year: "numeric",
     })}
+${langHint}
 Current subCategory: ${body.subCategory}
 customClauseAsked: ${Boolean(body.customClauseAsked)}
 Current collected fields JSON:
